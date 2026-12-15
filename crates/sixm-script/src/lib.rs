@@ -34,6 +34,7 @@
 
 mod abi;
 pub mod fivem;
+mod js;
 pub mod nui;
 
 pub use abi::{Args, Callback, FromScript, IntoScript, Rest, SVal};
@@ -79,14 +80,14 @@ pub struct CommandInfo {
 }
 
 /// The longest `usage` and detail line kept, and the most detail lines.
-const USAGE_MAX: usize = 120;
-const DETAIL_MAX: usize = 160;
-const DETAILS_MAX: usize = 12;
+pub(crate) const USAGE_MAX: usize = 120;
+pub(crate) const DETAIL_MAX: usize = 160;
+pub(crate) const DETAILS_MAX: usize = 12;
 /// The most values `complete` lists words for, words for each, and letters
 /// in a word.
-const COMPLETE_ARGS: usize = 8;
-const COMPLETE_WORDS: usize = 128;
-const WORD_MAX: usize = 32;
+pub(crate) const COMPLETE_ARGS: usize = 8;
+pub(crate) const COMPLETE_WORDS: usize = 128;
+pub(crate) const WORD_MAX: usize = 32;
 
 /// `complete`'s words: a list of lists, one for each value, or one list of
 /// words for the first. A word is one word, kept as it is; anything else
@@ -137,7 +138,7 @@ fn complete_table(lua: &Lua, lists: &[Vec<String>]) -> mlua::Result<Table> {
 }
 
 /// `s` cut to at most `max` characters.
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
@@ -160,6 +161,7 @@ pub enum Engine {
 /// The engine behind a [`Vm`].
 enum Backend {
     Luau(LuauVm),
+    Js(js::JsVm),
 }
 
 /// One resource's scripts, in the engine chosen for that resource. The host
@@ -182,7 +184,7 @@ impl Vm {
     pub fn with_engine(name: &str, engine: Engine, limits: Limits, log: impl Fn(String) + 'static) -> Result<Vm, String> {
         let inner = match engine {
             Engine::Luau => Backend::Luau(LuauVm::new(name, limits, log)?),
-            Engine::Js => return Err("the JS engine is not wired up yet".into()),
+            Engine::Js => Backend::Js(js::JsVm::new(name, limits, log)?),
         };
         Ok(Vm { inner })
     }
@@ -191,6 +193,7 @@ impl Vm {
     pub fn engine(&self) -> Engine {
         match &self.inner {
             Backend::Luau(_) => Engine::Luau,
+            Backend::Js(_) => Engine::Js,
         }
     }
 
@@ -200,11 +203,15 @@ impl Vm {
     pub(crate) fn luau(&self) -> &LuauVm {
         match &self.inner {
             Backend::Luau(v) => v,
+            Backend::Js(_) => panic!("a Luau-only path was used on a JS resource"),
         }
     }
 
     pub fn name(&self) -> &str {
-        self.luau().name()
+        match &self.inner {
+            Backend::Luau(v) => v.name(),
+            Backend::Js(v) => v.name(),
+        }
     }
 
     /// The raw Luau state. Luau-only; see [`Vm::luau`].
@@ -239,11 +246,25 @@ impl Vm {
     {
         match &self.inner {
             Backend::Luau(v) => v.host(table, name, f),
+            Backend::Js(v) => v.host(table, name, f),
+        }
+    }
+
+    /// Sets a resource global to a data value, under any engine.
+    pub fn put(&self, name: &str, value: impl Into<Json>) -> Result<(), String> {
+        let value = value.into();
+        match &self.inner {
+            Backend::Luau(v) => v.set(name, to_lua(&v.lua, &value).map_err(err)?),
+            Backend::Js(v) => v.put(name, value),
         }
     }
 
     pub fn database_budget(&self) -> Result<(), String> {
-        self.luau().database_budget()
+        match &self.inner {
+            Backend::Luau(v) => v.database_budget(),
+            // No database under JS yet; nothing to install.
+            Backend::Js(_) => Ok(()),
+        }
     }
 
     pub fn guarded<R>(&self, f: impl FnOnce() -> mlua::Result<R>) -> Result<R, String> {
@@ -251,71 +272,124 @@ impl Vm {
     }
 
     pub fn enable_nui_callbacks(&self) -> Result<(), String> {
-        self.luau().enable_nui_callbacks()
+        match &self.inner {
+            Backend::Luau(v) => v.enable_nui_callbacks(),
+            // NUI callbacks under JS are not wired yet.
+            Backend::Js(_) => Ok(()),
+        }
     }
 
     pub fn dispatch_nui(&self, name: &str, data: &Json, reply: impl Fn(Result<Json, String>) + 'static) -> Result<(), String> {
-        self.luau().dispatch_nui(name, data, reply)
+        match &self.inner {
+            Backend::Luau(v) => v.dispatch_nui(name, data, reply),
+            Backend::Js(_) => Err("NUI callbacks are not supported under the JS engine yet".into()),
+        }
     }
 
     pub fn load(&self, chunk: &str, source: &str) -> Result<(), String> {
-        self.luau().load(chunk, source)
+        match &self.inner {
+            Backend::Luau(v) => v.load(chunk, source),
+            Backend::Js(v) => v.load(chunk, source),
+        }
     }
 
     pub fn eval(&self, source: &str) -> Result<Json, String> {
-        self.luau().eval(source)
+        match &self.inner {
+            Backend::Luau(v) => v.eval(source),
+            Backend::Js(v) => v.eval(source),
+        }
     }
 
     pub fn dispatch_place(&self, kind: &str, args: &[Json]) -> Result<(), String> {
-        self.luau().dispatch_place(kind, args)
+        match &self.inner {
+            Backend::Luau(v) => v.dispatch_place(kind, args),
+            // Logical places are not wired under JS yet.
+            Backend::Js(_) => Ok(()),
+        }
     }
 
     pub fn fire(&self, event: &str, args: &[Json]) -> Vec<String> {
-        self.luau().fire(event, args)
+        match &self.inner {
+            Backend::Luau(v) => v.fire(event, args),
+            Backend::Js(v) => v.fire(event, args),
+        }
     }
 
     pub fn fire_with_rollback<F: FnOnce()>(&self, event: &str, args: &[Json], checkpoint: impl FnMut() -> F) -> Vec<String> {
-        self.luau().fire_with_rollback(event, args, checkpoint)
+        match &self.inner {
+            Backend::Luau(v) => v.fire_with_rollback(event, args, checkpoint),
+            Backend::Js(v) => v.fire_with_rollback(event, args, checkpoint),
+        }
     }
 
     pub fn ask(&self, event: &str, args: &[Json]) -> (bool, Vec<String>) {
-        self.luau().ask(event, args)
+        match &self.inner {
+            Backend::Luau(v) => v.ask(event, args),
+            Backend::Js(v) => v.ask(event, args),
+        }
     }
 
     pub fn handles(&self, event: &str) -> bool {
-        self.luau().handles(event)
+        match &self.inner {
+            Backend::Luau(v) => v.handles(event),
+            Backend::Js(v) => v.handles(event),
+        }
     }
 
     pub fn listens(&self, event: &str) -> bool {
-        self.luau().listens(event)
+        match &self.inner {
+            Backend::Luau(v) => v.listens(event),
+            Backend::Js(v) => v.listens(event),
+        }
     }
 
     pub fn fire_net(&self, event: &str, source: Option<u32>, args: &[Json]) -> Vec<String> {
-        self.luau().fire_net(event, source, args)
+        match &self.inner {
+            Backend::Luau(v) => v.fire_net(event, source, args),
+            Backend::Js(v) => v.fire_net(event, source, args),
+        }
     }
 
     pub fn commands(&self) -> Vec<CommandInfo> {
-        self.luau().commands()
+        match &self.inner {
+            Backend::Luau(v) => v.commands(),
+            Backend::Js(v) => v.commands(),
+        }
     }
 
     pub fn command_info(&self, name: &str) -> Option<CommandInfo> {
-        self.luau().command_info(name)
+        match &self.inner {
+            Backend::Luau(v) => v.command_info(name),
+            Backend::Js(v) => v.command_info(name),
+        }
     }
 
     pub fn command(&self, name: &str, source: u32, args: &[String], raw: &str) -> Option<Result<(), String>> {
-        self.luau().command(name, source, args, raw)
+        match &self.inner {
+            Backend::Luau(v) => v.command(name, source, args, raw),
+            Backend::Js(v) => v.command(name, source, args, raw),
+        }
     }
 
     pub fn tick(&self) -> Vec<String> {
-        self.luau().tick()
+        match &self.inner {
+            Backend::Luau(v) => v.tick(),
+            Backend::Js(v) => v.tick(),
+        }
     }
 
     pub fn take_errors(&self) -> Vec<String> {
-        self.luau().take_errors()
+        match &self.inner {
+            Backend::Luau(v) => v.take_errors(),
+            Backend::Js(v) => v.take_errors(),
+        }
     }
 
     pub fn memory(&self) -> usize {
-        self.luau().memory()
+        match &self.inner {
+            Backend::Luau(v) => v.memory(),
+            Backend::Js(v) => v.memory(),
+        }
     }
 }
 

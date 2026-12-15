@@ -354,3 +354,70 @@ fn host_functions_pass_callbacks_both_ways() {
     .unwrap();
     assert_eq!(vm.eval("local f = adder(10); return f(5)").unwrap(), json!(15));
 }
+
+fn js_vm() -> (Vm, Rc<RefCell<Vec<String>>>) {
+    let printed = Rc::new(RefCell::new(Vec::new()));
+    let p = printed.clone();
+    let limits = Limits { memory: 64 << 20, per_call: Duration::from_millis(500) };
+    (Vm::with_engine("test", Engine::Js, limits, move |l| p.borrow_mut().push(l)).unwrap(), printed)
+}
+
+#[test]
+fn js_runs_the_common_builtins() {
+    let (vm, printed) = js_vm();
+    assert_eq!(vm.engine(), Engine::Js);
+    // eval returns the value as JSON.
+    assert_eq!(vm.eval("1 + 2").unwrap(), json!(3));
+    // print logs with the resource's name.
+    vm.load("t", "print('hi', 2)").unwrap();
+    assert_eq!(*printed.borrow(), vec!["[test] hi 2".to_string()]);
+    // resource name and the json helper.
+    assert_eq!(vm.eval("resource").unwrap(), json!("test"));
+    assert_eq!(vm.eval("json.decode('[1,2,3]')[1]").unwrap(), json!(2));
+    assert_eq!(vm.eval("json.encode({a:1})").unwrap(), json!("{\"a\":1}"));
+    // local events: emit runs the handlers.
+    vm.load("ev", "globalThis.seen=0; on('ping', n => { globalThis.seen += n }); emit('ping', 5); emit('ping', 7);").unwrap();
+    assert_eq!(vm.eval("globalThis.seen").unwrap(), json!(12));
+    assert!(vm.handles("ping"));
+}
+
+#[test]
+fn js_host_functions_and_net() {
+    let (vm, _) = js_vm();
+    // A host function, one value and several (several come back as an array).
+    vm.host("math", "add", |(a, b): (i64, i64)| Ok(a + b)).unwrap();
+    assert_eq!(vm.eval("math.add(40, 2)").unwrap(), json!(42));
+    vm.host("", "pair", |ok: bool| Ok((ok, if ok { None } else { Some("no".to_owned()) }))).unwrap();
+    assert_eq!(vm.eval("pair(true)").unwrap(), json!([true, null]));
+    // A net event from the other side, source first.
+    vm.load("net", "net.on('hello', (src, msg) => { globalThis.last = [src, msg]; });").unwrap();
+    assert!(vm.listens("hello"));
+    assert!(vm.fire_net("hello", Some(9), &[json!("yo")]).is_empty());
+    assert_eq!(vm.eval("globalThis.last").unwrap(), json!([9, "yo"]));
+}
+
+#[test]
+fn js_commands_and_timers() {
+    let (vm, printed) = js_vm();
+    vm.load("cmd", "register_command('greet', (src, args, raw) => { print('hello ' + args[0]); }, {help:'say hi'});").unwrap();
+    let info = vm.command_info("greet").expect("command registered");
+    assert_eq!(info.help, "say hi");
+    printed.borrow_mut().clear();
+    vm.command("greet", 0, &["world".to_owned()], "greet world").unwrap().unwrap();
+    assert_eq!(*printed.borrow(), vec!["[test] hello world".to_string()]);
+    // A timer fires on the next tick.
+    vm.load("tm", "globalThis.fired = 0; set_timeout(0, () => { globalThis.fired += 1 });").unwrap();
+    assert!(vm.tick().is_empty());
+    assert_eq!(vm.eval("globalThis.fired").unwrap(), json!(1));
+}
+
+#[test]
+fn js_stops_a_runaway_loop() {
+    let printed = Rc::new(RefCell::new(Vec::new()));
+    let p = printed.clone();
+    let limits = Limits { memory: 64 << 20, per_call: Duration::from_millis(100) };
+    let vm = Vm::with_engine("slow", Engine::Js, limits, move |l| p.borrow_mut().push(l)).unwrap();
+    assert!(vm.eval("while (true) {}").is_err(), "an endless loop is stopped");
+    // The VM still works after a stopped call.
+    assert_eq!(vm.eval("1 + 1").unwrap(), json!(2));
+}
