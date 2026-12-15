@@ -52,9 +52,9 @@ use std::time::{Duration, Instant};
 
 use larp_net::server::{Handle, Scripts, Target, VOICE_RESOURCE, VoicePolicy};
 use larp_net::{Bundle, Impact, PlayerInfo};
-use mlua::{Lua, Value, Variadic};
+use mlua::{Value, Variadic};
 use serde::Deserialize;
-use sixm_script::{Json, Limits, Vm, to_json};
+use sixm_script::{Json, Limits, Rest, Vm, to_json};
 
 mod fivem;
 
@@ -782,34 +782,34 @@ impl Host {
     fn api(&self, vm: &Vm, instance: Arc<()>) -> Result<(), String> {
         if vm.name() == VOICE_RESOURCE {
             let h = self.handle.clone();
-            vm.function("voice", "set_mode", move |_, (id, mode): (u32, u8)| {
+            vm.host("voice", "set_mode", move |(id, mode): (u32, u8)| {
                 Ok(h.set_voice_mode(id, mode))
             })?;
             let h = self.handle.clone();
-            vm.function("voice", "join", move |_, (id, channel): (u32, u32)| Ok(h.join_voice_channel(id, channel)))?;
+            vm.host("voice", "join", move |(id, channel): (u32, u32)| Ok(h.join_voice_channel(id, channel)))?;
             let h = self.handle.clone();
-            vm.function("voice", "leave", move |_, (id, channel): (u32, u32)| Ok(h.leave_voice_channel(id, channel)))?;
+            vm.host("voice", "leave", move |(id, channel): (u32, u32)| Ok(h.leave_voice_channel(id, channel)))?;
         }
         let h = self.handle.clone();
-        vm.function("net", "emit", move |lua, (target, name, args): (i64, String, Variadic<Value>)| {
+        vm.host("net", "emit", move |(target, name, rest): (i64, String, Rest)| {
             let to = if target < 0 { Target::All } else { Target::Player(target as u32) };
-            h.emit(to, &name, to_json(lua, args)?);
+            h.emit(to, &name, rest.0);
             Ok(())
         })?;
         let h = self.handle.clone();
-        vm.function("", "players", move |lua, ()| {
+        vm.host("", "players", move |()| {
             let list: Vec<Json> = h.players().iter().map(|p| player_json(p, h.player(p.id).and_then(|(_, pos)| pos), h.zone(p.id), h.fluxer(p.id), h.seat(p.id))).collect();
-            sixm_script::to_lua(lua, &Json::Array(list))
+            Ok(Json::Array(list))
         })?;
         if vm.name() == "moderation" {
             let (h, admins, session) = (self.handle.clone(), self.admins.clone(), self.session.clone());
             let moves = std::rc::Rc::new(std::cell::RefCell::new(larp_net::server::Moves::default()));
             let (step, step_handle, step_admins) = (moves.clone(), h.clone(), admins.clone());
-            vm.function("", "step_move_group", move |_, enabled: bool| {
+            vm.host("", "step_move_group", move |enabled: bool| {
                 let roles = step_admins.read().unwrap_or_else(|e| e.into_inner());
                 Ok(step.borrow_mut().step_group(&step_handle, &roles, enabled))
             })?;
-            vm.function("", "moderate", move |_, (src, action, id, reason, selected): (u32, String, u32, String, Option<String>)| {
+            vm.host("", "moderate", move |(src, action, id, reason, selected): (u32, String, u32, String, Option<String>)| {
                 let roles = admins.read().unwrap_or_else(|e| e.into_inner());
                 let Some(context) = session.get() else { return Ok("Run this command directly.".to_owned()) };
                 if (src == 0) != context.0.is_none() { return Ok("Admin access required.".to_owned()) }
@@ -823,29 +823,30 @@ impl Host {
             })?;
         }
         let h = self.handle.clone();
-        vm.function("", "player", move |lua, id: u32| match h.player(id) {
-            Some((p, pos)) => sixm_script::to_lua(lua, &player_json(&p, pos, h.zone(id), h.fluxer(id), h.seat(id))),
-            None => Ok(Value::Nil),
+        vm.host("", "player", move |id: u32| match h.player(id) {
+            Some((p, pos)) => Ok(player_json(&p, pos, h.zone(id), h.fluxer(id), h.seat(id))),
+            None => Ok(Json::Null),
         })?;
         let h = self.handle.clone();
-        vm.function("", "notice", move |_, (id, text): (u32, String)| {
+        vm.host("", "notice", move |(id, text): (u32, String)| {
             h.notice(id, &text);
             Ok(())
         })?;
         let h = self.handle.clone();
-        vm.function("", "kick", move |_, (id, reason): (u32, Option<String>)| Ok(h.kick(id, reason.as_deref().unwrap_or("kicked"))))?;
+        vm.host("", "kick", move |(id, reason): (u32, Option<String>)| Ok(h.kick(id, reason.as_deref().unwrap_or("kicked"))))?;
         let h = self.handle.clone();
         // The model is a string: a Lua number can't hold 64 bits.
         let fleet = instance.clone();
-        vm.function("", "spawn_car", move |_, (id, model, options): (u32, String, Value)| {
+        vm.host("", "spawn_car", move |(id, model, options): (u32, String, Json)| {
             let (mut handoff, mut place) = (false, None);
-            if let Value::Table(t) = &options {
-                handoff = matches!(t.raw_get::<Value>("handoff")?, Value::Boolean(true));
+            if let Json::Object(t) = &options {
+                handoff = t.get("handoff") == Some(&Json::Bool(true));
                 // `at = {x, y, z}` and `heading` (degrees): a held car there.
-                if let Value::Table(at) = t.raw_get::<Value>("at")? {
-                    let pos: [f32; 3] = [at.raw_get(1)?, at.raw_get(2)?, at.raw_get(3)?];
-                    let heading: Option<f32> = t.raw_get("heading")?;
-                    place = Some((pos, heading.unwrap_or(0.)));
+                if let Some(Json::Array(at)) = t.get("at") {
+                    let n = |i: usize| at.get(i).and_then(Json::as_f64).unwrap_or(0.0) as f32;
+                    let pos: [f32; 3] = [n(0), n(1), n(2)];
+                    let heading = t.get("heading").and_then(Json::as_f64).unwrap_or(0.0) as f32;
+                    place = Some((pos, heading));
                 }
             }
             Ok(u64::from_str_radix(&model, 16).ok().and_then(|model| {
@@ -853,20 +854,20 @@ impl Host {
             }))
         })?;
         let h = self.handle.clone();
-        vm.function("", "remove_held_car", move |_, id: u32| {
+        vm.host("", "remove_held_car", move |id: u32| {
             Ok(h.remove_held_car(&instance, id))
         })?;
         let h = self.handle.clone();
-        vm.function("", "remove_object", move |_, object: u32| Ok(h.remove_object(object)))?;
+        vm.host("", "remove_object", move |object: u32| Ok(h.remove_object(object)))?;
         let h = self.handle.clone();
-        vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
+        vm.host("", "set_zone", move |(id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
         let (h, admins) = (self.handle.clone(), self.admins.clone());
-        vm.function("", "is_admin", move |_, id: u32| Ok(id == 0 || h.who(id, None).is_some_and(|(key, account)| admin_key(&admins, &key, account.as_ref()))))?;
+        vm.host("", "is_admin", move |id: u32| Ok(id == 0 || h.who(id, None).is_some_and(|(key, account)| admin_key(&admins, &key, account.as_ref()))))?;
         let h = self.handle.clone();
-        vm.function("world", "get", move |lua, ()| {
+        vm.host("world", "get", move |()| {
             let w = h.world();
             let weather = crate::weather::name_of(w.weather).map_or_else(|| format!("0x{:08x}", w.weather), str::to_owned);
-            sixm_script::to_lua(lua, &serde_json::json!({
+            Ok(serde_json::json!({
                 "hour": w.hour, "minute": w.minute, "minute_ms": w.ms_per_minute,
                 "weather": weather, "cycle": crate::weather::cycling(),
                 "traffic": w.traffic.map_or(1.0, |v| v.value()),
@@ -875,11 +876,11 @@ impl Host {
         })?;
         // The setters answer true, or false and why.
         let h = self.handle.clone();
-        vm.function("world", "set_traffic", move |_, value: f64| Ok(set_density(&h, value, |w, v| w.traffic = Some(v))))?;
+        vm.host("world", "set_traffic", move |value: f64| Ok(set_density(&h, value, |w, v| w.traffic = Some(v))))?;
         let h = self.handle.clone();
-        vm.function("world", "set_people", move |_, value: f64| Ok(set_density(&h, value, |w, v| w.people = Some(v))))?;
+        vm.host("world", "set_people", move |value: f64| Ok(set_density(&h, value, |w, v| w.people = Some(v))))?;
         let h = self.handle.clone();
-        vm.function("world", "set_time", move |_, time: String| {
+        vm.host("world", "set_time", move |time: String| {
             // Tried on a copy first: a refused time is not sent to everyone.
             if let Err(e) = crate::set_time(&mut h.world(), &time) {
                 return Ok((false, Some(e)));
@@ -888,7 +889,7 @@ impl Host {
             Ok((true, None))
         })?;
         let h = self.handle.clone();
-        vm.function("world", "set_minute_ms", move |_, ms: f64| {
+        vm.host("world", "set_minute_ms", move |ms: f64| {
             let ok = ms == 0.0 || (ms.fract() == 0.0 && (100.0..=3_600_000.0).contains(&ms));
             if ok {
                 h.set_world(|w| w.ms_per_minute = ms as u32);
@@ -896,14 +897,14 @@ impl Host {
             Ok((ok, (!ok).then_some("give 0 to stop the clock, or a whole number from 100 to 3600000")))
         })?;
         let h = self.handle.clone();
-        vm.function("world", "set_weather", move |_, (name, instant): (String, Option<bool>)| {
+        vm.host("world", "set_weather", move |(name, instant): (String, Option<bool>)| {
             Ok(match crate::weather::choose(&h, &name, instant.unwrap_or(false)) {
                 Ok(queued) => (true, queued.then(|| "queued".to_owned())),
                 Err(e) => (false, Some(e)),
             })
         })?;
         let commands = self.commands.clone();
-        vm.function("", "commands", move |lua: &Lua, ()| {
+        vm.host("", "commands", move |()| {
             let list: Vec<Json> = commands
                 .borrow()
                 .iter()
@@ -912,20 +913,20 @@ impl Host {
                         "usage": c.usage, "details": c.details, "complete": c.complete})
                 })
                 .collect();
-            sixm_script::to_lua(lua, &Json::Array(list))
+            Ok(Json::Array(list))
         })?;
         let later = self.later.clone();
-        vm.function("", "execute", move |_, line: String| {
+        vm.host("", "execute", move |line: String| {
             later.borrow_mut().push(Later::Execute(line));
             Ok(())
         })?;
         let later = self.later.clone();
-        vm.function("", "emit", move |lua, (name, args): (String, Variadic<Value>)| {
-            later.borrow_mut().push(Later::Local(name, to_json(lua, args)?));
+        vm.host("", "emit", move |(name, rest): (String, Rest)| {
+            later.borrow_mut().push(Later::Local(name, rest.0));
             Ok(())
         })?;
         let later = self.later.clone();
-        vm.function("", "give_weapon", move |_, (id, name): (u32, String)| {
+        vm.host("", "give_weapon", move |(id, name): (u32, String)| {
             if id != 0 && !name.is_empty() && name.len() <= 40 {
                 later.borrow_mut().push(Later::Local("weapons:script".into(), vec![Json::from(id), Json::from(name)]));
             }
@@ -961,23 +962,23 @@ fn store_api(vm: &Vm, file: std::path::PathBuf) -> Result<(), String> {
     };
     let all = std::rc::Rc::new(std::cell::RefCell::new(all));
     let read = all.clone();
-    vm.function("store", "get", move |lua, key: String| match read.borrow().get(&key) {
-        Some(v) => sixm_script::to_lua(lua, v),
-        None => Ok(Value::Nil),
+    vm.host("store", "get", move |key: String| match read.borrow().get(&key) {
+        Some(v) => Ok(v.clone()),
+        None => Ok(Json::Null),
     })?;
-    vm.function("store", "set", move |lua, (key, value): (String, Variadic<Value>)| {
-        let value = to_json(lua, value)?.into_iter().next().unwrap_or(Json::Null);
+    vm.host("store", "set", move |(key, rest): (String, Rest)| {
+        let value = rest.0.into_iter().next().unwrap_or(Json::Null);
         let mut all = all.borrow_mut();
         if value.is_null() {
             all.remove(&key);
         } else {
             all.insert(key, value);
         }
-        let text = serde_json::to_vec(&*all).map_err(|e| mlua::Error::runtime(e.to_string()))?;
+        let text = serde_json::to_vec(&*all).map_err(|e| e.to_string())?;
         if text.len() > MOST {
-            return Err(mlua::Error::runtime("the store is full"));
+            return Err("the store is full".into());
         }
-        crate::store::write(&file, text).map_err(|e| mlua::Error::runtime(format!("store.json: {e}")))
+        crate::store::write(&file, text).map_err(|e| format!("store.json: {e}"))
     })?;
     Ok(())
 }
