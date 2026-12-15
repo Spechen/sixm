@@ -2880,9 +2880,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 }
                             }
                             // An old connection for the same player must not reset
-                            // the sequence filter of its live replacement.
+                            // the sequence filter of its live replacement. A
+                            // non-finite position or heading is refused for every
+                            // object: stored, it serializes to JSON null and makes
+                            // each later Welcome undecodable, so nobody could join.
                             if !h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection)
-                                || !h.objects.get(&oid).is_some_and(|o| o.owner == id && (o.street.is_none() || (state.vehicle==o.model && state.pos.iter().all(|v|v.is_finite()) && state.heading.is_finite()))) {
+                                || !state.pos.iter().all(|v| v.is_finite()) || !state.heading.is_finite()
+                                || !h.objects.get(&oid).is_some_and(|o| o.owner == id && (o.street.is_none() || state.vehicle==o.model)) {
                                 None
                             } else if let Some(seq) = h.object_relays.entry(oid).or_default().accept(id, connection, state.seq) {
                                 state.seq = seq;

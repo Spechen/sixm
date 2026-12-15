@@ -210,6 +210,42 @@ fn a_stopping_server_says_goodbye() {
     }
 }
 
+// A shared object whose owner reports a non-finite position must not be
+// stored: a NaN serializes to JSON null and would make every later Welcome
+// undecodable, locking everyone out of the server.
+#[test]
+fn a_non_finite_object_position_never_blocks_new_joins() {
+    let rt = runtime();
+    let host = start(&rt);
+    let key = || Identity::generate().unwrap().pkcs8().to_vec();
+    let (attacker, _ra) = join(&host, 1, &key(), Profile::WAN);
+    eventually("attacker joined", || attacker.joined());
+    let id = attacker.view().id.unwrap();
+    // A place is needed before an object can be shared.
+    attacker.send_state(PlayerState { seq: 1, time: 1, ..Default::default() });
+    attacker.spawn_object(ObjectKind::Vehicle, 99, [0.; 3], 0.);
+    eventually("owner sees its car", || attacker.view().objects.values().any(|o| o.owner == id));
+    let car = *attacker.view().objects.iter().find(|(_, o)| o.owner == id).unwrap().0;
+    // Push a poisoned object state a few times.
+    for seq in 1..=4 {
+        attacker.send_object_state(
+            car,
+            PlayerState { seq, time: seq, pos: [f32::NAN, 0., 0.], vehicle: 99, ..Default::default() },
+        );
+        thread::sleep(Duration::from_millis(40));
+    }
+    // The server kept the object's last finite position, not the NaN.
+    assert!(
+        host.objects().iter().all(|o| o.pos.iter().all(|v| v.is_finite()) && o.heading.is_finite()),
+        "a non-finite object position was stored",
+    );
+    // A newcomer still receives a decodable Welcome and joins.
+    let (late, _rl) = join(&host, 2, &key(), Profile::WAN);
+    eventually("newcomer joins despite the poisoned object", || late.joined() && late.view().id.is_some());
+    drop((attacker, late));
+    host.task.abort();
+}
+
 #[test]
 #[ignore = "40 real clients, two seeded latency profiles; run off-peak"]
 fn forty_peers_on_shared_roads() {
