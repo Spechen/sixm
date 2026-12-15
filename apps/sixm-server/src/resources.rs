@@ -54,7 +54,7 @@ use larp_net::server::{Handle, Scripts, Target, VOICE_RESOURCE, VoicePolicy};
 use larp_net::{Bundle, Impact, PlayerInfo};
 use mlua::{Value, Variadic};
 use serde::Deserialize;
-use sixm_script::{Json, Limits, Rest, Vm, to_json};
+use sixm_script::{Engine, Json, Limits, Rest, Vm, to_json};
 
 mod fivem;
 
@@ -104,6 +104,24 @@ impl Manifest {
 
 fn yes() -> bool {
     true
+}
+
+/// Which engine a resource runs in, from its scripts' extensions: all `.js`
+/// is JavaScript, all `.luau`/`.lua` (or none) is Luau, a mix is refused.
+fn engine_of(manifest: &Manifest) -> Result<Engine, String> {
+    let (mut js, mut luau) = (false, false);
+    for p in manifest.server_scripts.iter().chain(&manifest.client_scripts) {
+        if p.ends_with(".js") {
+            js = true;
+        } else if p.ends_with(".luau") || p.ends_with(".lua") {
+            luau = true;
+        }
+    }
+    match (js, luau) {
+        (true, true) => Err("a resource's scripts must be all .luau or all .js, not a mix".into()),
+        (true, false) => Ok(Engine::Js),
+        _ => Ok(Engine::Luau),
+    }
 }
 
 /// What reaches the scripts' thread.
@@ -682,16 +700,20 @@ impl Host {
             let voice = manifest.voice_policy(name)?;
             // The client's files, checked before anything runs.
             let bundle = client_bundle(name, &dir, &manifest, fx.as_ref())?;
+            // FiveM resources are Luau; otherwise the engine follows the
+            // scripts' extensions.
+            let engine = if fx.is_some() { Engine::Luau } else { engine_of(&manifest)? };
             let log = self.log.clone();
-            let vm = Vm::new(name, Limits::SERVER, move |l| log(l))?;
+            let vm = Vm::with_engine(name, engine, Limits::SERVER, move |l| log(l))?;
             let lease = self.world.load(name)?;
             let cars = Cars(self.handle.clone(), Arc::new(()));
             self.api(&vm, cars.1.clone())?;
-            if fx.is_none(){ areas::bind(&vm, lease.0.clone(), self.handle.clone())?; }
+            // Logical areas are Luau-only for now (they pass script callbacks).
+            if fx.is_none() && engine == Engine::Luau { areas::bind(&vm, lease.0.clone(), self.handle.clone())?; }
             let db = self.db.bind(&vm)?;
             store_api(&vm, dir.join("store.json"))?;
             if name == "weapons" {
-                vm.set("weapon_list", read(&dir, "weapons.txt")?)?;
+                vm.put("weapon_list", read(&dir, "weapons.txt")?)?;
             }
             if let Some(fx) = &fx {
                 let (later, me) = (self.later.clone(), name.to_owned());
@@ -932,7 +954,7 @@ impl Host {
             }
             Ok(())
         })?;
-        vm.set("SERVER", true)?;
+        vm.put("SERVER", true)?;
         Ok(())
     }
 }

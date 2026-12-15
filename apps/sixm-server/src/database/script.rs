@@ -266,6 +266,9 @@ impl Engine {
             lane: self.tx[hash].clone(),
             pending: self.pending.clone(),
         };
+        // The database API is Luau-only for now; a JS resource gets an inert
+        // session (no `db` globals) until it is ported to the host ABI.
+        if vm.engine() == sixm_script::Engine::Luau {
         vm.api("db")
             .raw_set("NULL", Value::NULL)
             .map_err(|e| e.to_string())?;
@@ -413,6 +416,7 @@ impl Engine {
         }
         vm.database_budget()?;
         vm.load("db-await", include_str!("../database.luau"))?;
+        }
         Ok(session)
     }
 }

@@ -1122,3 +1122,18 @@ fn resources_hear_deaths_and_respawns() {
     drop((a, b, server));
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn engine_follows_the_scripts_extensions() {
+    let m = |server: &[&str], client: &[&str]| Manifest {
+        server_scripts: server.iter().map(|s| s.to_string()).collect(),
+        client_scripts: client.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    };
+    assert_eq!(engine_of(&m(&["server.luau"], &["client.luau"])).unwrap(), Engine::Luau);
+    assert_eq!(engine_of(&m(&["server.js"], &["client.js"])).unwrap(), Engine::Js);
+    // No scripts defaults to Luau.
+    assert_eq!(engine_of(&m(&[], &[])).unwrap(), Engine::Luau);
+    // A mix of languages in one resource is refused.
+    assert!(engine_of(&m(&["server.js"], &["client.luau"])).is_err());
+}

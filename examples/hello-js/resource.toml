@@ -1,0 +1,3 @@
+description = "The hello example, in JavaScript: a server greeting command and a one-row menu."
+server_scripts = ["server.js"]
+client_scripts = ["client.js"]
