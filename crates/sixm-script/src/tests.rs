@@ -299,3 +299,58 @@ fn every_script_we_ship_loads() {
         }
     }
 }
+
+#[test]
+fn host_functions_take_and_return_plain_rust_types() {
+    let (vm, _) = vm();
+    // Primitives, a tuple argument, and a plain return.
+    vm.host("math", "add", |(a, b): (i64, i64)| Ok(a + b)).unwrap();
+    assert_eq!(vm.eval("return math.add(2, 40)").unwrap(), json!(42));
+    // A missing argument is nil; Option sees it as None.
+    vm.host("opt", "or_default", |n: Option<i64>| Ok(n.unwrap_or(-1))).unwrap();
+    assert_eq!(vm.eval("return opt.or_default(7)").unwrap(), json!(7));
+    assert_eq!(vm.eval("return opt.or_default()").unwrap(), json!(-1));
+    // A list in, a list out.
+    vm.host("", "reverse", |mut v: Vec<String>| {
+        v.reverse();
+        Ok(v)
+    })
+    .unwrap();
+    assert_eq!(vm.eval(r#"return reverse({"a","b","c"})"#).unwrap(), json!(["c", "b", "a"]));
+    // Several return values, as a FiveM-style (ok, err) pair.
+    vm.host("", "checked", |ok: bool| Ok((ok, if ok { None } else { Some("nope".to_owned()) }))).unwrap();
+    assert_eq!(vm.eval("local ok, err = checked(false); return {ok, err}").unwrap(), json!([false, "nope"]));
+    assert_eq!(vm.eval("local ok, err = checked(true); return {ok, err == nil}").unwrap(), json!([true, true]));
+    // A variadic tail, as JSON.
+    vm.host("", "count", |rest: Rest| Ok(rest.0.len() as i64)).unwrap();
+    assert_eq!(vm.eval("return count(1, 'two', true, nil, 5)").unwrap(), json!(5));
+    // An error becomes a Lua error the script can catch.
+    vm.host("", "boom", |()| -> Result<(), String> { Err("kaboom".into()) }).unwrap();
+    assert_eq!(vm.eval("local ok, e = pcall(boom); return ok").unwrap(), json!(false));
+}
+
+#[test]
+fn host_functions_pass_callbacks_both_ways() {
+    let (vm, _) = vm();
+    // A script function handed to the host, called by the host with JSON.
+    let seen: Rc<RefCell<Vec<Json>>> = Rc::new(RefCell::new(Vec::new()));
+    let s = seen.clone();
+    vm.host("", "later", move |cb: Callback| {
+        let r = cb.call(&[json!(3), json!(4)]).map_err(|e| e)?;
+        s.borrow_mut().push(r);
+        Ok(())
+    })
+    .unwrap();
+    vm.load("t", "later(function(a, b) return a * b end)").unwrap();
+    assert_eq!(*seen.borrow(), vec![json!(12)]);
+
+    // A host function that returns a callback the script then calls.
+    vm.host("", "adder", |n: i64| {
+        Ok(Callback::new(move |args: &[Json]| {
+            let x = args.first().and_then(Json::as_i64).unwrap_or(0);
+            Ok(json!(n + x))
+        }))
+    })
+    .unwrap();
+    assert_eq!(vm.eval("local f = adder(10); return f(5)").unwrap(), json!(15));
+}

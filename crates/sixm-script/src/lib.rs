@@ -32,8 +32,11 @@
 //! Values cross between scripts, sides and the host as JSON
 //! ([`serde_json::Value`]); JSON's null is Lua's nil.
 
+mod abi;
 pub mod fivem;
 pub mod nui;
+
+pub use abi::{Args, Callback, FromScript, IntoScript, Rest, SVal};
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -224,6 +227,19 @@ impl Vm {
         F: Fn(&Lua, A) -> mlua::Result<R> + 'static,
     {
         self.luau().function(table, name, f)
+    }
+
+    /// Adds an engine-agnostic host function (see [`crate::abi`]). Prefer this
+    /// to [`Vm::function`]: it runs under any engine.
+    pub fn host<A, R, F>(&self, table: &str, name: &str, f: F) -> Result<(), String>
+    where
+        A: FromScript,
+        R: IntoScript,
+        F: Fn(A) -> Result<R, String> + 'static,
+    {
+        match &self.inner {
+            Backend::Luau(v) => v.host(table, name, f),
+        }
     }
 
     pub fn database_budget(&self) -> Result<(), String> {
@@ -428,6 +444,38 @@ impl LuauVm {
     {
         let f = self.lua.create_function(f).map_err(err)?;
         if table.is_empty() { self.env.raw_set(name, f) } else { self.api(table).raw_set(name, f) }.map_err(err)
+    }
+
+    /// Adds an engine-agnostic host function as the resource's global
+    /// `table.name` (or `name` if `table` is empty). The same closure runs
+    /// under any engine; see [`crate::abi`].
+    pub fn host<A, R, F>(&self, table: &str, name: &str, f: F) -> Result<(), String>
+    where
+        A: FromScript,
+        R: IntoScript,
+        F: Fn(A) -> Result<R, String> + 'static,
+    {
+        let func = self
+            .lua
+            .create_function(move |lua, margs: MultiValue| {
+                let svals = margs
+                    .into_iter()
+                    .map(|v| mlua_to_sval(lua, v))
+                    .collect::<mlua::Result<Vec<SVal>>>()?;
+                let mut args = Args::new(&svals);
+                let a = A::from_script(&mut args).map_err(mlua::Error::runtime)?;
+                let outs = f(a)
+                    .map_err(mlua::Error::runtime)?
+                    .into_script()
+                    .map_err(mlua::Error::runtime)?;
+                let mut mv = MultiValue::new();
+                for s in outs {
+                    mv.push_back(sval_to_mlua(lua, s)?);
+                }
+                Ok(mv)
+            })
+            .map_err(err)?;
+        if table.is_empty() { self.env.raw_set(name, func) } else { self.api(table).raw_set(name, func) }.map_err(err)
     }
 
     fn now(start: Instant) -> f64 {
@@ -863,6 +911,46 @@ pub fn to_lua(lua: &Lua, v: &Json) -> mlua::Result<Value> {
 /// A script's values (a host function's arguments) as JSON.
 pub fn to_json(lua: &Lua, args: Variadic<Value>) -> mlua::Result<Vec<Json>> {
     args.into_iter().map(|v| if v.is_nil() { Ok(Json::Null) } else { lua.from_value(v) }).collect()
+}
+
+/// A Lua value as an [`SVal`]: a function becomes a [`Callback`]; everything
+/// else goes through the same JSON conversion as values that cross sides.
+fn mlua_to_sval(lua: &Lua, v: Value) -> mlua::Result<SVal> {
+    match v {
+        Value::Function(f) => Ok(SVal::Function(callback_from_lua(lua, f))),
+        Value::Nil => Ok(SVal::Json(Json::Null)),
+        other => Ok(SVal::Json(lua.from_value(other)?)),
+    }
+}
+
+/// An [`SVal`] as a Lua value: a [`Callback`] becomes a Lua function that
+/// forwards its arguments and result as JSON.
+fn sval_to_mlua(lua: &Lua, s: SVal) -> mlua::Result<Value> {
+    match s {
+        SVal::Json(j) => to_lua(lua, &j),
+        SVal::Function(c) => {
+            let f = lua.create_function(move |lua, margs: Variadic<Value>| {
+                let jargs = to_json(lua, margs)?;
+                let r = c.call(&jargs).map_err(mlua::Error::runtime)?;
+                to_lua(lua, &r)
+            })?;
+            Ok(Value::Function(f))
+        }
+    }
+}
+
+/// A Lua function as a [`Callback`] the host can call with JSON. The handle
+/// keeps the function alive and is called within the resource's VM turn.
+fn callback_from_lua(lua: &Lua, f: Function) -> Callback {
+    let lua = lua.clone();
+    Callback::new(move |jargs: &[Json]| {
+        let mut mv = MultiValue::new();
+        for j in jargs {
+            mv.push_back(to_lua(&lua, j).map_err(err)?);
+        }
+        let ret: Value = f.call(mv).map_err(err)?;
+        lua.from_value(ret).map_err(err)
+    })
 }
 
 #[cfg(test)]
