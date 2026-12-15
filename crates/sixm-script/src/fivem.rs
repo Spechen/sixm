@@ -16,7 +16,7 @@ use std::time::Duration;
 use mlua::{Table, Value};
 use serde::{Deserialize, Serialize};
 
-use crate::{Json, Limits, Vm, err, to_lua};
+use crate::{Json, Limits, LuauVm, Vm, err, to_lua};
 
 /// The bundle's file that says its scripts are FiveM's: an [`Info`] as JSON.
 pub const INDEX: &str = ".sixm-fivem-v1";
@@ -225,7 +225,26 @@ pub(crate) fn translate(source: &str) -> (String, Names) {
 const WORDS: &[&str] =
     &["and", "or", "not", "if", "elseif", "while", "until", "return", "in", "function", "then", "do", "else", "repeat", "end", "for", "local", "nil"];
 
+/// FiveM support is Luau-only; the wrapper forwards to the Luau backend.
 impl Vm {
+    pub fn enable_fivem(&self, info: &Info) -> Result<(), String> {
+        self.luau().enable_fivem(info)
+    }
+
+    pub fn load_fivem(&self, path: &str, source: &str) -> Result<(), String> {
+        self.luau().load_fivem(path, source)
+    }
+
+    pub fn fivem_missing<'a>(&self, sources: impl Iterator<Item = &'a str>) -> Vec<String> {
+        self.luau().fivem_missing(sources)
+    }
+
+    pub fn fivem_kvp(&self, file: PathBuf) -> Result<(), String> {
+        self.luau().fivem_kvp(file)
+    }
+}
+
+impl LuauVm {
     /// Makes this VM one FiveM scripts can run in. The host's own functions
     /// for it are to be in the global `__fivem` already: `others(name, ...)`
     /// (an event for the other resources), `kvp_*` ([`Vm::fivem_kvp`]),

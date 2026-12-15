@@ -143,8 +143,168 @@ pub(crate) fn text<'a>(lua: &Lua, source: &'a str) -> mlua::chunk::Chunk<'a> {
     lua.load(source).set_mode(mlua::chunk::ChunkMode::Text)
 }
 
-/// One resource's scripts.
+/// Which script engine a resource runs in. Chosen per resource; a resource
+/// is all one engine (see the host's loader).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    /// Luau (Roblox's Lua), via mlua. The original engine; FiveM
+    /// compatibility and the bundled resources run here.
+    Luau,
+    /// JavaScript, via V8 (deno_core).
+    Js,
+}
+
+/// The engine behind a [`Vm`].
+enum Backend {
+    Luau(LuauVm),
+}
+
+/// One resource's scripts, in the engine chosen for that resource. The host
+/// (the server and the game's mod) drives every resource through this type,
+/// whatever engine runs inside. Construct with [`Vm::new`] (Luau) or
+/// [`Vm::with_engine`].
 pub struct Vm {
+    inner: Backend,
+}
+
+impl Vm {
+    /// A new, empty Luau resource `name`; `log` gets its `print`s. Shorthand
+    /// for [`Vm::with_engine`] with [`Engine::Luau`].
+    pub fn new(name: &str, limits: Limits, log: impl Fn(String) + 'static) -> Result<Vm, String> {
+        Self::with_engine(name, Engine::Luau, limits, log)
+    }
+
+    /// A new, empty resource `name` running in `engine`; `log` gets its
+    /// `print`s.
+    pub fn with_engine(name: &str, engine: Engine, limits: Limits, log: impl Fn(String) + 'static) -> Result<Vm, String> {
+        let inner = match engine {
+            Engine::Luau => Backend::Luau(LuauVm::new(name, limits, log)?),
+            Engine::Js => return Err("the JS engine is not wired up yet".into()),
+        };
+        Ok(Vm { inner })
+    }
+
+    /// Which engine runs this resource.
+    pub fn engine(&self) -> Engine {
+        match &self.inner {
+            Backend::Luau(_) => Engine::Luau,
+        }
+    }
+
+    /// The Luau backend, for Luau-only paths (FiveM, the database template
+    /// renderer). Panics on a non-Luau resource; callers reach it only from
+    /// code that a Luau resource runs.
+    pub(crate) fn luau(&self) -> &LuauVm {
+        match &self.inner {
+            Backend::Luau(v) => v,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.luau().name()
+    }
+
+    /// The raw Luau state. Luau-only; see [`Vm::luau`].
+    pub fn lua(&self) -> &Lua {
+        self.luau().lua()
+    }
+
+    pub fn api(&self, name: &str) -> Table {
+        self.luau().api(name)
+    }
+
+    pub fn set(&self, name: &str, value: impl mlua::IntoLua) -> Result<(), String> {
+        self.luau().set(name, value)
+    }
+
+    pub fn function<A, R, F>(&self, table: &str, name: &str, f: F) -> Result<(), String>
+    where
+        A: mlua::FromLuaMulti,
+        R: mlua::IntoLuaMulti,
+        F: Fn(&Lua, A) -> mlua::Result<R> + 'static,
+    {
+        self.luau().function(table, name, f)
+    }
+
+    pub fn database_budget(&self) -> Result<(), String> {
+        self.luau().database_budget()
+    }
+
+    pub fn guarded<R>(&self, f: impl FnOnce() -> mlua::Result<R>) -> Result<R, String> {
+        self.luau().guarded(f)
+    }
+
+    pub fn enable_nui_callbacks(&self) -> Result<(), String> {
+        self.luau().enable_nui_callbacks()
+    }
+
+    pub fn dispatch_nui(&self, name: &str, data: &Json, reply: impl Fn(Result<Json, String>) + 'static) -> Result<(), String> {
+        self.luau().dispatch_nui(name, data, reply)
+    }
+
+    pub fn load(&self, chunk: &str, source: &str) -> Result<(), String> {
+        self.luau().load(chunk, source)
+    }
+
+    pub fn eval(&self, source: &str) -> Result<Json, String> {
+        self.luau().eval(source)
+    }
+
+    pub fn dispatch_place(&self, kind: &str, args: &[Json]) -> Result<(), String> {
+        self.luau().dispatch_place(kind, args)
+    }
+
+    pub fn fire(&self, event: &str, args: &[Json]) -> Vec<String> {
+        self.luau().fire(event, args)
+    }
+
+    pub fn fire_with_rollback<F: FnOnce()>(&self, event: &str, args: &[Json], checkpoint: impl FnMut() -> F) -> Vec<String> {
+        self.luau().fire_with_rollback(event, args, checkpoint)
+    }
+
+    pub fn ask(&self, event: &str, args: &[Json]) -> (bool, Vec<String>) {
+        self.luau().ask(event, args)
+    }
+
+    pub fn handles(&self, event: &str) -> bool {
+        self.luau().handles(event)
+    }
+
+    pub fn listens(&self, event: &str) -> bool {
+        self.luau().listens(event)
+    }
+
+    pub fn fire_net(&self, event: &str, source: Option<u32>, args: &[Json]) -> Vec<String> {
+        self.luau().fire_net(event, source, args)
+    }
+
+    pub fn commands(&self) -> Vec<CommandInfo> {
+        self.luau().commands()
+    }
+
+    pub fn command_info(&self, name: &str) -> Option<CommandInfo> {
+        self.luau().command_info(name)
+    }
+
+    pub fn command(&self, name: &str, source: u32, args: &[String], raw: &str) -> Option<Result<(), String>> {
+        self.luau().command(name, source, args, raw)
+    }
+
+    pub fn tick(&self) -> Vec<String> {
+        self.luau().tick()
+    }
+
+    pub fn take_errors(&self) -> Vec<String> {
+        self.luau().take_errors()
+    }
+
+    pub fn memory(&self) -> usize {
+        self.luau().memory()
+    }
+}
+
+/// One resource's scripts, in a single sandboxed Luau VM. Wrapped by [`Vm`].
+pub(crate) struct LuauVm {
     name: String,
     lua: Lua,
     env: Table,
@@ -180,9 +340,9 @@ fn err(e: mlua::Error) -> String {
     }
 }
 
-impl Vm {
+impl LuauVm {
     /// A new, empty resource `name`; `log` gets its `print`s.
-    pub fn new(name: &str, limits: Limits, log: impl Fn(String) + 'static) -> Result<Vm, String> {
+    pub fn new(name: &str, limits: Limits, log: impl Fn(String) + 'static) -> Result<LuauVm, String> {
         let libs = StdLib::COROUTINE | StdLib::TABLE | StdLib::OS | StdLib::STRING | StdLib::UTF8 | StdLib::BIT | StdLib::MATH | StdLib::BUFFER;
         let lua = Lua::new_with(libs, LuaOptions::new()).map_err(err)?;
         let g = lua.globals();
@@ -214,7 +374,7 @@ impl Vm {
         env.set_metatable(Some(meta)).map_err(err)?;
 
         let log: Rc<dyn Fn(String)> = Rc::new(log);
-        let vm = Vm {
+        let vm = LuauVm {
             name: name.to_owned(),
             handlers: lua.create_table().map_err(err)?,
             net_handlers: lua.create_table().map_err(err)?,
